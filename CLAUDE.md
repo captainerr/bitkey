@@ -94,8 +94,10 @@ cargo test / cargo build
 just lint                          # buf lint
 
 # terraform/ — own Hermit env; see `just` for the full list
-just lint                          # tflint + tfsec (init-linter first on a fresh checkout)
-just validate                      # terragrunt validate
+just lint                          # tflint only (run init-linter first on a fresh checkout).
+                                   # tfsec runs in CI (terraform/.github/workflows/terraform.yml), not here.
+just validate                      # per-module `terraform init -backend=false` + `terraform validate`
+                                   # over every modules/**/main.tf — plain terraform, not terragrunt
 just fmt                           # terraform fmt + terragrunt hcl format
 just atlantis-yaml                 # regenerate atlantis.yaml — it is generated, don't hand-edit
 
@@ -227,11 +229,16 @@ assertions. Tiers matter:
   needs the backend running. Tests tagged `IsolatedTest` must run single-threaded
   and have their own recipes (`test-integration-jvm-isolated`).
 - **New non-isolated JVM integration tests must be assigned to a shard** in
-  `app/scripts/jvm-integration-test-shards/`. `run validate` discovers test
-  classes automatically and fails CI on any unassigned, duplicated, or stale
+  `app/scripts/jvm-integration-test-shards/`. In CI, `run validate` discovers test
+  classes automatically and fails on any unassigned, duplicated, or stale
   assignment — this is what stops a new test from being silently skipped by the
-  sharded CI lane. Adding or renaming a shard also requires updating the matrices
-  in the (unpublished) app and server workflows.
+  sharded CI lane. **`run validate` cannot be run on this checkout**: it compares
+  the shard list against the matrices in `.github/workflows/{app,server}.yml`,
+  which are unpublished here. That check runs *before* test discovery, so it dies
+  with `FileNotFoundError` without reporting a single assignment problem — the
+  failure tells you nothing about your tests. `run list` and `run args <shard>` do
+  work — use `args` to see the exact Gradle invocation a shard expands to. Assign
+  new tests by editing the shard map directly and rely on CI to validate.
 - Snapshot tests: Paparazzi on Android (`recordPaparazziDebug` /
   `verifyPaparazziDebug`), swift-snapshot-testing on iOS. Both are generated from
   annotated presentation models by `gradle/snapshot-generator`. PNGs are stored in
@@ -311,7 +318,12 @@ reserved for firmware update.
 
 Don't spend time bisecting these — they fail on an untouched checkout of `main`:
 
-- `automation/feedback-loop`: 3 tests in `tests/test_scaffold.py` (`TestCli`
-  execute/emit-preview cases) fail with `0 != 1` on `builderbot_triggered` —
-  the pipeline reports "skipped 1 generated proposal pending eval/PR-ready
-  state". The other 365 pass.
+- `automation/feedback-loop`: 3 of 368 tests in `tests/test_scaffold.py::TestCli`
+  fail. They share a theme — an LLM-generated proposal never reaches the
+  pr_ready/handoff state the test expects — but each asserts on a *different*
+  symptom, so don't fingerprint all three by one message:
+  - `test_execute_writes_run_bundle_with_linear_urls` — `builderbot_triggered` is `0 != 1`
+  - `test_llm_can_write_emit_preview_for_approved_route` — `proposal_eval["pr_ready"]` is `0 != 1`
+  - `test_blocked_llm_proposal_writes_memory_without_builderbot_label` — the Linear
+    plan description says `eval_failed` where the test looks for `judge_rejected`
+    (the judge blocks on `nonexistent_parent_directory` / `invalid_repair_response`)
