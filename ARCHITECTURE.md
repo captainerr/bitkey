@@ -86,14 +86,28 @@ flowchart TD
 ```
 
 Server co-signing is gated by individually checked rules in
-`server/src/api/mobile_pay/src/spend_rules/`:
+`server/src/api/mobile_pay/src/spend_rules/`. The directory holds six rule concepts, but they are
+composed into different sets — see the `SpendRuleSet` constructors in `mod.rs` rather than reading
+the file listing as a rule list:
 
-- `daily_spend_limit_rule` — checked against a `DailySpendingRecord`. The window rolls at 3AM, so
-  yesterday's record is often still live.
-- `all_psbt_inputs_belong_to_wallet_rule`, `all_psbt_outputs_belong_to_wallet_rule`, and
-  `no_psbt_outputs_belong_to_wallet_rule`
-- `address_screening_rule`
-- `transaction_verification_rule`
+| Rule | Mobile Pay | Sweep |
+| --- | --- | --- |
+| `AddressScreeningRule` | ✅ | ✅ |
+| `AllPsbtInputsBelongToWalletRule` | ✅ | ✅ |
+| `DailySpendingLimitRule` | ✅ | — |
+| `NoPsbtOutputsBelongToWalletRule` | ✅ | — |
+| `TransactionVerificationRule` | ✅ | — |
+| `AllPsbtOutputsBelongToWalletRule` | — | ✅ |
+
+Mobile Pay checks five; sweep checks three. Each set has a parallel `_v2` constructor selecting V2
+rule variants for private (chaincode-delegated) keysets, so there are eleven `impl Rule` blocks for
+six concepts — `AddressScreeningRule` is the one without a V2.
+
+The two output rules are inverses, and shouldn't be read as a group: `NoPsbtOutputsBelongToWalletRule`
+rejects self-sends on Mobile Pay (`is_addressed_to_self`), while `AllPsbtOutputsBelongToWalletRule`
+requires every output to belong to the destination wallet during a sweep.
+`DailySpendingLimitRule` is checked against a `DailySpendingRecord` whose window rolls at 3AM, so
+yesterday's record is often still live.
 
 Only once every rule passes is the PSBT handed to WSM. `signing_processor.rs` is a typestate
 (`Initialized → Validated → Signed`), so "sign" is unreachable without passing validation.
