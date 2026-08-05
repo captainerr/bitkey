@@ -70,6 +70,7 @@ just detekt / just ktlint-format   # Kotlin static analysis / formatting
 just android-app-install           # build + install debug Android app
 just xcodegen                      # regenerate ios/Wallet.xcodeproj (required after project.yml or KMP API changes)
 just pr-ready                      # the full pre-merge gate (slow; runs everything below)
+bin/ai-gradle :desktop:app:run     # run the shared UI on the JVM — no emulator/simulator needed
 
 # server/
 just run-integration               # whole local cluster (api + wsm + sidecars) via goreman
@@ -86,8 +87,21 @@ inv test --target <name>           # a single test target
 inv build --platform w1            # build a platform (w1, w3-core, w3-uxc — see config/platforms.yaml)
 inv snapshot.verify                # UI snapshot tests
 
+# core/ — plain cargo, no justfile
+cargo test / cargo build
+
 # proto/
 just lint                          # buf lint
+
+# terraform/ — own Hermit env; see `just` for the full list
+just lint                          # tflint + tfsec (init-linter first on a fresh checkout)
+just validate                      # terragrunt validate
+just fmt                           # terraform fmt + terragrunt hcl format
+just atlantis-yaml                 # regenerate atlantis.yaml — it is generated, don't hand-edit
+
+# automation/feedback-loop/ — plain Python, no test runner config
+python -m unittest discover -s tests   # 368 tests; bare `discover` or `-t .` raises ImportError
+python -m feedback_loop run --pr <url> # --dry-run is the default; --execute writes
 ```
 
 **Single Gradle test** — note the project-path transform described under "Module
@@ -115,8 +129,15 @@ ui/        presentation, design system, feature UI
 android/   Android app shell + Compose UI
 ios/       iOS app shell (mostly UIKit, some SwiftUI)
 shared/    app-component (the DI graph root), xc-framework (iOS umbrella framework), integration-testing
+desktop/   Compose Desktop JVM shell that hosts the same shared UI (see below)
 rust/      Rust crates + FFI wrappers consumed by the KMP code
 ```
+
+`desktop/app` is the fastest way to *see* a UI change: it builds the real app
+graph (`JvmAppComponentImpl`) and renders `AppUiStateMachine` through Compose
+Desktop, so `bin/ai-gradle :desktop:app:run` exercises shared UI without an
+Android emulator or iOS simulator. It is a development surface, not a shipped
+product — Android and iOS remain the platforms that matter for correctness.
 
 `libs/` must not depend on `domain/` or `ui/`; `domain/` must not depend on `ui/`.
 Each layer's `README.md` states its rule.
@@ -280,3 +301,17 @@ reserved for firmware update.
 - **Blox workstations** (hosted Linux dev VMs) have extra setup: `just blox-setup`,
   `Brewfile.linux`, `.env.blox` (sets `LIBCLANG_PATH` for bindgen), and
   `just android-emulator` for a headless emulator.
+- **`proto/` is consumed by path, not by a published artifact.** `domain/emergency-exit-kit/impl`
+  points Wire's `sourcePath` at `proto/build/wallet/emergencyaccesskit/v1` and
+  generates Kotlin from it at build time, so editing a shared proto changes the
+  app build directly. (`proto/README.md` says to run `bin/make lint`; there is no
+  `bin/make` — use `just lint`.)
+
+## Known-failing on a clean checkout
+
+Don't spend time bisecting these — they fail on an untouched checkout of `main`:
+
+- `automation/feedback-loop`: 3 tests in `tests/test_scaffold.py` (`TestCli`
+  execute/emit-preview cases) fail with `0 != 1` on `builderbot_triggered` —
+  the pipeline reports "skipped 1 generated proposal pending eval/PR-ready
+  state". The other 365 pass.
