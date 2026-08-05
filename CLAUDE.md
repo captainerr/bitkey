@@ -20,6 +20,7 @@ work from inside the project directory.
 | `firmware/` | Device firmware (C, FreeRTOS, Meson)                                                 | `invoke` (`inv`)       |
 | `proto/`    | Shared protobufs                                                                     | `buf`, driven by `just` |
 | `terraform/`| Infrastructure as code                                                               | Terragrunt, driven by `just` |
+| `automation/feedback-loop/` | Python CLI turning merged-PR review feedback into guidance proposals | Python                 |
 
 This checkout is a published subset of the internal repo. `README.md`'s table
 lists `nodes/`, `app/docs` is a symlink to a `docs/` tree, and several READMEs
@@ -41,11 +42,13 @@ source firmware/activate            # firmware has its own env (plus pyenv boots
 source terraform/bin/activate-hermit
 ```
 
-`app/bin` is a symlink to the root `bin/`. Once activated, `just` is the entry
-point in every project that has a `justfile` — run `just` with no arguments to
-list recipes for that directory. Recipes cross-call each other (`app`'s
-`start-backend` delegates to `server`'s), so prefer a recipe over reconstructing
-its command by hand.
+`app/bin` is a symlink to the root `bin/`; `app/ios/bin` is a separate, minimal
+env (just `xcodegen`). Once activated, `just` is the entry point in every project
+that has a `justfile` — run `just` with no arguments to list recipes for that
+directory. Recipes cross-call each other (`app`'s `start-backend` delegates to
+`server`'s), so prefer a recipe over reconstructing its command by hand.
+
+Rust is pinned to 1.91.1 by `rust-toolchain.toml` in both `core/` and `server/`.
 
 Firmware and some app builds need submodules: `git submodule update --init --recursive`.
 
@@ -76,15 +79,25 @@ just test-some <filter>            # single test / module
 just fmt                           # cargo fmt + clippy --fix
 
 # firmware/
+./bootstrap.sh                     # one-time: pyenv, pip requirements, criterion
 inv --list                         # all tasks
 inv test                           # unit tests
+inv test --target <name>           # a single test target
+inv build --platform w1            # build a platform (w1, w3-core, w3-uxc — see config/platforms.yaml)
 inv snapshot.verify                # UI snapshot tests
 
 # proto/
 just lint                          # buf lint
 ```
 
-Single Gradle test: `bin/ai-gradle :domain:account:impl:jvmTest --tests '*AccountServiceImplTests*'`.
+**Single Gradle test** — note the project-path transform described under "Module
+triads" below; the Gradle project is `:domain:account-impl`, *not*
+`:domain:account:impl`:
+
+```bash
+bin/ai-gradle :domain:account-impl:jvmTest --tests '*AccountServiceImplTests*'
+bin/ai-gradle :domain:account-impl:jvmIntegrationTest --tests '*AccountRepositoryImplComponentTests*'
+```
 
 `just pr-ready` (in `app/`) is the authoritative definition of "green": detekt,
 both lockfile verifications, all unit tests, Android + iOS snapshot verification,
@@ -118,17 +131,29 @@ this: `impl`, `fake`, and `testing` automatically get an `api` dependency on
 their sibling `public`, and consumers should depend on `public` — depending on
 another feature's `impl` is the smell this structure exists to prevent.
 
-Dependencies are declared with type-safe project accessors derived from the
-directory path: `projects.domain.bitkeyPrimitivesPublic`,
-`projects.libs.stdlibPublic`. `settings.gradle.kts` pins `rootProject.name` so
-those accessors stay stable.
+`settings.gradle.kts` declares each module through a `module(":domain:wallet:impl")`
+helper that **rewrites the path into a flat, unique Gradle project name**:
+directory `domain/wallet/impl/` becomes Gradle project `:domain:wallet-impl`
+(so that many `:impl` modules don't collide when publishing artifacts). Use the
+hyphenated form on the command line. Dependencies are declared with type-safe
+project accessors derived from the same path:
+`projects.domain.bitkeyPrimitivesPublic`, `projects.libs.stdlibPublic`.
+`settings.gradle.kts` pins `rootProject.name` so those accessors stay stable.
+
+Scaffold a new module with `app/scripts/create_module.sh` — it prompts for the
+directory, module types, and source sets, then creates the directories and
+`build.gradle.kts` files, writes a README, and registers the modules in
+`settings.gradle.kts`.
 
 ### Dependency injection
 
 kotlin-inject + anvil, with a repo-specific shorthand: annotate an implementation
 with `@BitkeyInject(AppScope::class)` (see `libs/di-scopes`) and it is bound as a
 singleton for every supertype it implements. Scopes are `AppScope` and
-`ActivityScope`. `shared/app-component` is the graph root. Codegen lives in
+`ActivityScope` — the latter is a subscope that exists for the Android `Activity`
+lifecycle, and **all UI state machine implementations belong in `ActivityScope`**
+(on iOS and JVM the two scopes are effectively the same, but the convention holds
+across platforms). `shared/app-component` is the graph root. Codegen lives in
 `gradle/di-codegen` (KSP), so adding a binding means a KSP run, not manual wiring.
 
 ### State machines produce platform-agnostic models
@@ -157,6 +182,20 @@ compiled: `just verify-db-schema` (`verifySqlDelightMigration` +
 `…ForeignKeyCheck`) runs as part of `test-unit-all`, so any schema edit needs a
 migration that passes it.
 
+### Code conventions enforced by a custom detekt ruleset
+
+`app/gradle/detekt-rules` defines a `bitkey` ruleset (all rules active in
+`app/detekt/config.yml`). These fail `just detekt`, so know them before writing code:
+
+- **Use `com.github.michaelbull.result.Result` (`Ok`/`Err`), never `kotlin.Result`.**
+  The stdlib type can't carry custom failure types and swallows
+  `CancellationException`. This is the most common trip-up.
+- **DAOs must not import service packages.** A DAO is data-access only; if it
+  needs service logic, that logic belongs in a service that orchestrates the DAO.
+- No focused Kotest tests (`f`-prefixed) may be committed.
+- New feature flags must be registered in the feature flag list.
+- `collectAsState` must be `remember`ed.
+
 ### Testing conventions
 
 Kotest `FunSpec` throughout, `shouldBe`-style matchers, Turbine for flow
@@ -166,9 +205,16 @@ assertions. Tiers matter:
 - `jvmIntegrationTest` — real component graph via `AppTester.launchNewApp()`,
   needs the backend running. Tests tagged `IsolatedTest` must run single-threaded
   and have their own recipes (`test-integration-jvm-isolated`).
+- **New non-isolated JVM integration tests must be assigned to a shard** in
+  `app/scripts/jvm-integration-test-shards/`. `run validate` discovers test
+  classes automatically and fails CI on any unassigned, duplicated, or stale
+  assignment — this is what stops a new test from being silently skipped by the
+  sharded CI lane. Adding or renaming a shard also requires updating the matrices
+  in the (unpublished) app and server workflows.
 - Snapshot tests: Paparazzi on Android (`recordPaparazziDebug` /
-  `verifyPaparazziDebug`), swift-snapshot-testing on iOS. PNGs are stored in Git
-  LFS. **Never commit locally recorded iOS snapshots** — the recipes say so
+  `verifyPaparazziDebug`), swift-snapshot-testing on iOS. Both are generated from
+  annotated presentation models by `gradle/snapshot-generator`. PNGs are stored in
+  Git LFS. **Never commit locally recorded iOS snapshots** — the recipes say so
   because local renders differ from CI's simulator.
 - `maestro-test/` holds end-to-end flows (`just maestro ios|android`).
 - `.known_test_flakes.yaml` is the allowlist of known-flaky tests; add here
@@ -187,10 +233,16 @@ the copy.
 Rust workspace under `server/src`, split into `api` (fromagerie: axum handlers,
 one crate per bounded context — `account`, `recovery`, `mobile_pay`,
 `notification`, …) and `wsm` (the Wallet Security Module, which runs inside an
-AWS Nitro enclave; `wsm-enclave` is built into an EIF image). Rocket is still the
-config layer — `ROCKET_PROFILE` and `src/api/Rocket.toml` select environment
-config even though routing is axum. Endpoints are documented with `utoipa`
-annotations and must be registered in the crate's `ApiDoc` (see `server/README.md`).
+AWS Nitro enclave; `wsm-enclave` is built into an EIF image). Crates follow a
+`repository` (DynamoDB) → `service` → `routes` shape, and `src/api/server/src/lib.rs`
+composes every crate's router, middleware, and Swagger endpoints into the deployed
+binary. Rocket is still the config layer — `ROCKET_PROFILE` and
+`src/api/Rocket.toml` select environment config even though routing is axum.
+Endpoints are documented with `utoipa` annotations and must be registered in the
+crate's `ApiDoc` (see `server/README.md`).
+
+Only one `opentelemetry` crate version may appear in `Cargo.lock` — duplicates
+have caused trace-propagation bugs, and `just cargo-lock-check` asserts the invariant.
 
 Local development runs against docker sidecars: dynamodb-local, mysql, jaeger
 (traces at `localhost:16686`), and a bitcoind regtest node whose treasury wallet
@@ -202,16 +254,20 @@ funds a wallet from it.
 Meson build wrapped by `invoke` tasks in `firmware/tasks/`. Layout is
 `app/` (per-product firmware: `w1`, `w3-*`), `lib/` (portable logic), `hal/`
 (hardware abstraction), `mcu/`, `config/` (platform + partition definitions).
-External parties cannot build the full firmware — a proprietary fingerprint
-matching library is withheld — but tests and fuzzers do build. App↔device comms
-are protobufs over APDUs ("WCA", `firmware/lib/wca`); NDEF is reserved for
-firmware update.
+Platforms and their default build targets are declared in `config/platforms.yaml`;
+targets are named `<partitions>-<rev>-<image>-<slot>-<variant>` (e.g.
+`w1a-evt-app-a-dev`), and `inv build --target <name>` infers the platform from the
+prefix. External parties cannot build the full firmware — a proprietary
+fingerprint matching library is withheld — but tests and fuzzers do build.
+App↔device comms are protobufs over APDUs ("WCA", `firmware/lib/wca`); NDEF is
+reserved for firmware update.
 
 ## Cross-cutting conventions
 
 - **Formatting/linting is per-language**: ktlint + detekt (Kotlin, config in
   `app/.editorconfig` and `app/detekt`), swiftformat (Swift), `cargo fmt` +
-  clippy (Rust), clang-format (firmware C), taplo (TOML).
+  clippy (Rust), clang-format (firmware C), taplo (TOML — `.taplo.toml` reorders
+  `Cargo.toml` keys and arrays).
 - **Git LFS** holds snapshot PNGs, prebuilt `bdk-ffi` static libs, and media
   assets — see `.gitattributes`. `git lfs install --local` (or
   `just install-git-lfs`) before touching them.
@@ -221,3 +277,6 @@ firmware update.
 - `.git-blame-ignore-revs` exists; large reformat commits are excluded from blame.
 - Add a Rust dependency and you may also need to allowlist it:
   `allow-rust-packages.yaml`, `allow-gradle-packages.yaml`, `allow-spm-packages.yaml`.
+- **Blox workstations** (hosted Linux dev VMs) have extra setup: `just blox-setup`,
+  `Brewfile.linux`, `.env.blox` (sets `LIBCLANG_PATH` for bindgen), and
+  `just android-emulator` for a headless emulator.
